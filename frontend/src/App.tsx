@@ -1,34 +1,29 @@
-import { useEffect, useState } from 'react'
-import MapCanvas from './components/MapCanvas'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { fetchWorld } from './services/world'
 import { fetchSimulation, startSimulation, pauseSimulation, tickSimulation, resetSimulation } from './services/simulation'
 import type { SimulationState, World } from './types'
 
+const TerrainMap3D = lazy(() => import('./components/TerrainMap3D'))
+
 export default function App() {
-  const [world, setWorld] = useState<World | null>(null)
-  const [simulation, setSimulation] = useState<SimulationState | null>(null)
-  const [worldError, setWorldError] = useState('')
-  const [simulationError, setSimulationError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const requestedSeed = Number(new URLSearchParams(window.location.search).get('seed') ?? 42)
-  const seed = Number.isInteger(requestedSeed) ? requestedSeed : 42
-
-  useEffect(() => {
-    fetchWorld(seed).then(setWorld).catch((error: unknown) => setWorldError(error instanceof Error ? error.message : 'Unknown error'))
-    fetchSimulation().then(setSimulation).catch((error: unknown) => setSimulationError(error instanceof Error ? error.message : 'Unknown error'))
-  }, [seed])
-
-  const perform = async (action: () => Promise<SimulationState>) => {
-    setBusy(true); setSimulationError('')
-    try { setSimulation(await action()) }
-    catch (error) { setSimulationError(error instanceof Error ? error.message : 'Simulation action failed') }
-    finally { setBusy(false) }
-  }
-
-  return <main className="shell"><header><div className="eyebrow">DUNESDAY HACKATHON · TRACK 02</div><h1>Arrakis<span>OS</span></h1><p>Environmental intelligence for a living desert.</p></header>
-    <section className="map-panel"><div className="panel-heading"><div><div className="eyebrow">SIMULATION / SURFACE SCAN</div><h2>Desert world</h2></div><div className="seed">{world ? `SEED ${world.seed}` : 'INITIALIZING'}</div></div>
-      {worldError ? <div className="state error"><strong>Could not reach the world API.</strong><span>{worldError}</span></div> : world ? <MapCanvas world={world} harvester={simulation?.harvester}/> : <div className="state">Loading desert world…</div>}
-      <section className="sim-controls" aria-label="Simulation controls"><div className="sim-summary"><div className="eyebrow">SIMULATION CONTROL</div><strong>Tick {simulation?.tick ?? '—'} · {simulation?.status ?? 'Loading'}</strong><span>Harvester ({simulation?.harvester.x ?? '—'}, {simulation?.harvester.y ?? '—'}) · Water {simulation ? `${simulation.harvester.water} / ${simulation.harvester.max_water}` : '—'}</span></div><div className="buttons"><button disabled={busy || !simulation} onClick={() => void perform(startSimulation)}>Start</button><button disabled={busy || !simulation} onClick={() => void perform(pauseSimulation)}>Pause</button><button disabled={busy || !simulation} onClick={() => void perform(tickSimulation)}>Advance tick</button><button disabled={busy || !simulation} onClick={() => void perform(resetSimulation)}>Reset</button></div>{busy && <small>Updating simulation…</small>}{simulationError && <div className="sim-error" role="alert">Simulation error: {simulationError}</div>}</section>
-      {world && <div className="legend"><span><i className="swatch sand"/>Sand · cost {world.terrain_movement_costs.sand}</span><span><i className="swatch dune"/>Dune · cost {world.terrain_movement_costs.dune}</span><span><i className="swatch rock"/>Rock · cost {world.terrain_movement_costs.rock}</span><span><b className="symbol spice">S</b>Spice field</span><span><b className="symbol settlement">⌂</b>Settlement</span><span><b className="symbol water">W</b>Water station</span></div>}
-    </section><footer>40 × 40 GRID <span>·</span> SIMULATED ENVIRONMENT <span>·</span> ARRAKIS PULSE</footer></main>
+  const [world, setWorld] = useState<World | null>(null), [simulation, setSimulation] = useState<SimulationState | null>(null)
+  const [worldError, setWorldError] = useState(''), [simulationError, setSimulationError] = useState(''), [busy, setBusy] = useState(false), [locations, setLocations] = useState(true)
+  const requestedSeed = Number(new URLSearchParams(window.location.search).get('seed') ?? 42), seed = Number.isInteger(requestedSeed) ? requestedSeed : 42
+  useEffect(() => { fetchWorld(seed).then(setWorld).catch((e: unknown) => setWorldError(e instanceof Error ? e.message : 'World request failed')); fetchSimulation().then(setSimulation).catch((e: unknown) => setSimulationError(e instanceof Error ? e.message : 'Simulation request failed')) }, [seed])
+  const perform = async (action: () => Promise<SimulationState>) => { setBusy(true); setSimulationError(''); try { setSimulation(await action()) } catch (e) { setSimulationError(e instanceof Error ? e.message : 'Simulation action failed') } finally { setBusy(false) } }
+  const water = simulation?.harvester
+  return <main className="dashboard">
+    <header className="topbar"><div className="brand"><span className="brand-mark">▲</span><h1>Arrakis<span>OS</span></h1></div><div className="brand-copy"><strong>DESERT OPERATIONS DASHBOARD</strong><span>Environmental intelligence · Resource operations</span></div><div className="top-status"><span className="sector">ARRAKIS · SECTOR 07</span><span className="online">● API {simulation ? 'CONNECTED' : 'CHECKING'}</span><span className="tick">TICK {simulation?.tick ?? '—'}</span></div></header>
+    <div className="workspace">
+      <aside className="left-column">
+        <section className="card mission"><h2><b>◎</b> Mission status</h2><dl><div><dt>Mission</dt><dd>Desert survey</dd></div><div><dt>Harvester</dt><dd className="gold">{water ? `H-01 · (${water.x}, ${water.y})` : 'Loading state'}</dd></div><div><dt>Status</dt><dd><span className={`status-pill ${simulation?.status ?? ''}`}>{simulation?.status ?? 'Loading'}</span></dd></div><div><dt>Simulation time</dt><dd>Tick {simulation?.tick ?? '—'}</dd></div></dl><div className="control-buttons"><button disabled={busy || !simulation} onClick={() => void perform(startSimulation)}>Start</button><button disabled={busy || !simulation} onClick={() => void perform(pauseSimulation)}>Pause</button><button disabled={busy || !simulation} onClick={() => void perform(tickSimulation)}>Advance tick</button><button disabled={busy || !simulation} onClick={() => void perform(resetSimulation)}>Reset</button></div>{busy && <small>Updating…</small>}{simulationError && <p className="error-message" role="alert">{simulationError}</p>}</section>
+        <section className="card water-card"><h2><b>♧</b> Water budget</h2>{water ? <><div className="water-number">{water.water}<small> / {water.max_water}</small></div><div className="water-bar"><i style={{ width: `${Math.max(0, Math.min(100, water.water / water.max_water * 100))}%` }}/></div><p className="muted">Current harvester reserve</p></> : <p className="muted">Waiting for simulation state…</p>}</section>
+      </aside>
+      <section className="card map-card"><div className="map-heading"><div><h2>⌖ Desert terrain</h2><span>Seeded shaded relief · 40 × 40 simulation coordinates</span></div><div className="layer-control"><label><input type="checkbox" checked disabled/> Terrain</label><label><input type="checkbox" checked={locations} onChange={e => setLocations(e.target.checked)}/> Locations</label><label className="unavailable"><input type="checkbox" disabled/> Risk unavailable</label><label className="unavailable"><input type="checkbox" disabled/> Route unavailable</label></div></div>
+        {worldError ? <div className="map-message error-message">World unavailable: {worldError}</div> : world ? <div className="map-viewport"><Suspense fallback={<div className="map-message">Loading 3D terrain…</div>}><TerrainMap3D world={world} harvester={simulation?.harvester} showLocations={locations}/></Suspense></div> : <div className="map-message">Generating desert terrain…</div>}
+        <div className="map-legend"><span><i className="legend-sand"/>Sand</span><span><i className="legend-dune"/>Dune</span><span><i className="legend-rock"/>Rock</span><span><b className="legend-spice">S</b>Spice field</span><span><b className="legend-settlement">⌂</b>Settlement</span><span><b className="legend-water">W</b>Water station</span><span><b className="legend-harvester">H</b>Harvester</span></div>
+      </section>
+      <aside className="right-column"><section className="card unavailable-card"><h2><b>↗</b> Route planning</h2><span className="unavailable-tag">UNAVAILABLE</span><p>Route data is not provided by the current simulation API.</p><small>Planned routes and rerouting require routing functionality.</small></section><section className="card unavailable-card"><h2><b>ⓘ</b> Decision explanation</h2><p>No route decision has been made.</p><small>This panel will show an explanation when route data exists.</small></section><section className="card unavailable-card"><h2><b>∿</b> Environmental risk</h2><div className="risk-empty">No prediction data</div><p>Threat estimates and sensor measurements are unavailable.</p><small>No risk score is being inferred from terrain.</small></section></aside>
+    </div><footer>ARRAKIS PULSE <span>·</span> WORLD SEED {world?.seed ?? '—'} <span>·</span> SIMULATION {simulation?.status?.toUpperCase() ?? 'LOADING'}</footer>
+  </main>
 }

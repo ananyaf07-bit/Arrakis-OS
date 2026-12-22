@@ -1,0 +1,158 @@
+import { useEffect, useRef, useState } from 'react'
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import MapCanvas from './MapCanvas'
+import type { Point, World } from '../types'
+
+type Props = { world: World; harvester?: Point; showLocations?: boolean }
+type MeshData = { positions: Float32Array; colors: Float32Array; uvs: Float32Array; indices: Uint32Array; resolution: number }
+type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group }
+const meshCache = new WeakMap<World, MeshData>()
+const RESOLUTION = 200
+const HEIGHT_SCALE = 8
+const WORLD_SPAN = 40
+const INITIAL_CAMERA_POSITION = new THREE.Vector3(31, 31, 42)
+const INITIAL_CAMERA_TARGET = new THREE.Vector3(0, .1, 0)
+const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value))
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t
+const fade = (value: number) => value * value * value * (value * (value * 6 - 15) + 10)
+const GRADIENTS = [[1, 0], [.7071, .7071], [0, 1], [-.7071, .7071], [-1, 0], [-.7071, -.7071], [0, -1], [.7071, -.7071]] as const
+
+function hash(x: number, y: number, seed: number) {
+  let h = Math.imul(x ^ seed, 0x45d9f3b) ^ Math.imul(y + seed, 0x119de1f3)
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b); h ^= h >>> 16
+  return (h >>> 0) / 4294967295
+}
+function gradientDot(gx: number, gy: number, dx: number, dy: number, seed: number) {
+  const g = GRADIENTS[Math.floor(hash(gx, gy, seed) * GRADIENTS.length)]; return g[0] * dx + g[1] * dy
+}
+function gradientNoise(x: number, y: number, seed: number) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy, u = fade(fx), v = fade(fy)
+  const n00 = gradientDot(ix, iy, fx, fy, seed), n10 = gradientDot(ix + 1, iy, fx - 1, fy, seed), n01 = gradientDot(ix, iy + 1, fx, fy - 1, seed), n11 = gradientDot(ix + 1, iy + 1, fx - 1, fy - 1, seed)
+  return lerp(lerp(n00, n10, u), lerp(n01, n11, u), v) * 1.4142
+}
+function fbm(x: number, y: number, seed: number, octaves = 4) {
+  let sum = 0, amplitude = .55, frequency = 1, totalAmplitude = 0
+  for (let octave = 0; octave < octaves; octave++) { sum += gradientNoise(x * frequency, y * frequency, seed + octave * 997) * amplitude; totalAmplitude += amplitude; amplitude *= .5; frequency *= 2.02 }
+  return sum / totalAmplitude
+}
+function smoothGrid(grid: Float32Array, width: number, height: number, x: number, y: number) {
+  const sx = clamp(x, 0, width - 1), sy = clamp(y, 0, height - 1), x0 = Math.floor(sx), y0 = Math.floor(sy), x1 = Math.min(x0 + 1, width - 1), y1 = Math.min(y0 + 1, height - 1), tx = fade(sx - x0), ty = fade(sy - y0)
+  return lerp(lerp(grid[y0 * width + x0], grid[y0 * width + x1], tx), lerp(grid[y1 * width + x0], grid[y1 * width + x1], tx), ty)
+}
+function materialFields(world: World) {
+  const count = world.width * world.height, rock = new Float32Array(count), dune = new Float32Array(count), scratchRock = new Float32Array(count), scratchDune = new Float32Array(count)
+  const kernel = [.04576, .11186, .20847, .2678, .20847, .11186, .04576]
+  for (let y = 0; y < world.height; y++) for (let x = 0; x < world.width; x++) { const i = y * world.width + x, tile = world.terrain[y][x]; scratchRock[i] = tile === 'rock' ? 1 : 0; scratchDune[i] = tile === 'dune' ? 1 : 0 }
+  const horizontalRock = new Float32Array(count), horizontalDune = new Float32Array(count)
+  for (let y = 0; y < world.height; y++) for (let x = 0; x < world.width; x++) { let r = 0, d = 0; for (let k = -3; k <= 3; k++) { const sx = clamp(x + k, 0, world.width - 1), w = kernel[k + 3], i = y * world.width + sx; r += scratchRock[i] * w; d += scratchDune[i] * w } horizontalRock[y * world.width + x] = r; horizontalDune[y * world.width + x] = d }
+  for (let y = 0; y < world.height; y++) for (let x = 0; x < world.width; x++) { let r = 0, d = 0; for (let k = -3; k <= 3; k++) { const sy = clamp(y + k, 0, world.height - 1), w = kernel[k + 3], i = sy * world.width + x; r += horizontalRock[i] * w; d += horizontalDune[i] * w } rock[y * world.width + x] = r; dune[y * world.width + x] = d }
+  return { rock, dune }
+}
+function elevation(world: World, x: number, z: number, rock: number, dune: number) {
+  const nx = x / world.width, nz = z / world.height, seed = world.seed
+  const warpX = fbm(nx * 2.15 + 3.7, nz * 2.15 - 8.1, seed + 31, 3), warpZ = fbm(nx * 2.15 - 6.2, nz * 2.15 + 4.3, seed + 73, 3)
+  const broad = fbm(nx * 4.4 + warpX * .85, nz * 4.4 + warpZ * .85, seed + 101, 5)
+  const detail = fbm(nx * 12 + warpX, nz * 12 + warpZ, seed + 211, 3)
+  const ridged = Math.pow(1 - Math.abs(fbm(nx * 3.8 + warpX, nz * 3.8 + warpZ, seed + 307, 4)), 2.1)
+  const basin = fbm(nx * 2.4 - warpZ * .4, nz * 2.4 + warpX * .4, seed + 401, 4)
+  return broad * .34 + detail * .045 + (basin - .5) * .16 + Math.max(0, broad + .11) * (.42 + rock * 1.55) + ridged * (.035 + dune * .19) + rock * .13
+}
+function sampleVisualElevation(world: World, x: number, z: number, materials = materialFields(world)) {
+  const rock = smoothGrid(materials.rock, world.width, world.height, x - .5, z - .5), dune = smoothGrid(materials.dune, world.width, world.height, x - .5, z - .5)
+  return elevation(world, x, z, rock, dune) * HEIGHT_SCALE
+}
+function createMeshData(world: World): MeshData {
+  const cached = meshCache.get(world); if (cached) return cached
+  const count = RESOLUTION * RESOLUTION, positions = new Float32Array(count * 3), colors = new Float32Array(count * 3), uvs = new Float32Array(count * 2), indices = new Uint32Array((RESOLUTION - 1) * (RESOLUTION - 1) * 6), materials = materialFields(world)
+  const sand = new THREE.Color('#c99b5a'), dune = new THREE.Color('#db9141'), copper = new THREE.Color('#99582f'), rock = new THREE.Color('#4a3d35'), charcoal = new THREE.Color('#302c29'), color = new THREE.Color()
+  for (let iz = 0; iz < RESOLUTION; iz++) for (let ix = 0; ix < RESOLUTION; ix++) {
+    const i = iz * RESOLUTION + ix, x = ix / (RESOLUTION - 1) * world.width, z = iz / (RESOLUTION - 1) * world.height
+    const rockWeight = smoothGrid(materials.rock, world.width, world.height, x - .5, z - .5), duneWeight = smoothGrid(materials.dune, world.width, world.height, x - .5, z - .5)
+    const h = elevation(world, x, z, rockWeight, duneWeight), y = h * HEIGHT_SCALE
+    positions[i * 3] = (x / world.width - .5) * WORLD_SPAN; positions[i * 3 + 1] = y; positions[i * 3 + 2] = (z / world.height - .5) * WORLD_SPAN
+    uvs[i * 2] = x / world.width * 18; uvs[i * 2 + 1] = z / world.height * 18
+    color.copy(sand).lerp(dune, clamp(duneWeight * .8)).lerp(copper, clamp(Math.max(0, h) * .48)).lerp(rock, clamp(rockWeight * .74)).lerp(charcoal, clamp(rockWeight * Math.max(0, h) * .22))
+    colors[i * 3] = color.r; colors[i * 3 + 1] = color.g; colors[i * 3 + 2] = color.b
+  }
+  let cursor = 0
+  for (let z = 0; z < RESOLUTION - 1; z++) for (let x = 0; x < RESOLUTION - 1; x++) { const a = z * RESOLUTION + x, b = a + 1, c = a + RESOLUTION, d = c + 1; indices[cursor++] = a; indices[cursor++] = c; indices[cursor++] = b; indices[cursor++] = b; indices[cursor++] = c; indices[cursor++] = d }
+  const result = { positions, colors, uvs, indices, resolution: RESOLUTION }; meshCache.set(world, result); return result
+}
+function makeSurfaceTexture(seed: number) {
+  const size = 96, data = new Uint8Array(size * size * 4)
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { const i = (y * size + x) * 4, value = 198 + Math.floor(hash(x, y, seed + 809) * 42); data[i] = value; data[i + 1] = value; data[i + 2] = value; data[i + 3] = 255 }
+  const texture = new THREE.DataTexture(data, size, size, THREE.RGBAFormat); texture.wrapS = THREE.RepeatWrapping; texture.wrapT = THREE.RepeatWrapping; texture.magFilter = THREE.LinearFilter; texture.minFilter = THREE.LinearMipmapLinearFilter; texture.generateMipmaps = true; texture.needsUpdate = true; return texture
+}
+function makeTerrain(world: World) {
+  const data = createMeshData(world), geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3)); geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3)); geometry.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2)); geometry.setIndex(new THREE.BufferAttribute(data.indices, 1)); geometry.computeVertexNormals(); geometry.computeBoundingSphere()
+  const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .97, metalness: 0, bumpMap: makeSurfaceTexture(world.seed), bumpScale: .025, side: THREE.FrontSide })
+  const mesh = new THREE.Mesh(geometry, material); mesh.receiveShadow = true; mesh.castShadow = true; mesh.name = 'procedural-desert-terrain'; return mesh
+}
+function makeLabel(text: string, color: string) {
+  const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d')!; canvas.width = 256; canvas.height = 64
+  ctx.fillStyle = 'rgba(19,15,11,.88)'; ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.beginPath(); ctx.roundRect(4, 4, 248, 56, 14); ctx.fill(); ctx.stroke()
+  ctx.fillStyle = '#fff0d2'; ctx.font = 'bold 25px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, 128, 32, 228)
+  const texture = new THREE.CanvasTexture(canvas); texture.colorSpace = THREE.SRGBColorSpace
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false })); sprite.scale.set(3.0, .75, 1); sprite.position.y = .75; return sprite
+}
+function addMarker(group: THREE.Group, terrain: THREE.Mesh, world: World, point: Point, color: number, symbol: string, title: string) {
+  const x = (point.x + .5) / world.width * WORLD_SPAN - WORLD_SPAN / 2, z = (point.y + .5) / world.height * WORLD_SPAN - WORLD_SPAN / 2
+  const raycaster = new THREE.Raycaster(new THREE.Vector3(x, 100, z), new THREE.Vector3(0, -1, 0)), hit = raycaster.intersectObject(terrain, false)[0]
+  const y = (hit?.point.y ?? sampleVisualElevation(world, point.x + .5, point.y + .5)) + .22
+  const marker = new THREE.Group(); marker.position.set(x, y, z)
+  const material = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: .5, roughness: .55 })
+  const sphere = new THREE.Mesh(new THREE.SphereGeometry(.24, 14, 10), material); marker.add(sphere)
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(.34, .035, 6, 20), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: .8 })); halo.rotation.x = Math.PI / 2; marker.add(halo)
+  const label = makeLabel(`${symbol}  ${title}`, `#${new THREE.Color(color).getHexString()}`); label.position.set(.45, .75, 0); marker.add(label)
+  marker.userData = { worldX: point.x, worldY: point.y, symbol, title }; group.add(marker)
+}
+function disposeObject(root: THREE.Object3D) {
+  root.traverse(object => {
+    const mesh = object as THREE.Mesh, geometry = mesh.geometry
+    if (geometry) geometry.dispose()
+    const material = mesh.material
+    if (material) for (const item of Array.isArray(material) ? material : [material]) { const textured = item as THREE.Material & { map?: THREE.Texture; bumpMap?: THREE.Texture; roughnessMap?: THREE.Texture }; textured.map?.dispose(); textured.bumpMap?.dispose(); textured.roughnessMap?.dispose(); item.dispose() }
+  })
+}
+
+export default function TerrainMap3D({ world, harvester, showLocations = true }: Props) {
+  const hostRef = useRef<HTMLDivElement>(null), viewRef = useRef<View | null>(null)
+  const [webglUnavailable, setWebglUnavailable] = useState(false)
+  useEffect(() => {
+    const host = hostRef.current; if (!host) return
+    let renderer: THREE.WebGLRenderer
+    try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'low-power' }) }
+    catch { setWebglUnavailable(true); return }
+    setWebglUnavailable(false)
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.12
+    renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap; renderer.domElement.className = 'terrain-webgl-canvas'; host.appendChild(renderer.domElement)
+    const scene = new THREE.Scene(); scene.background = new THREE.Color('#21170f')
+    const camera = new THREE.PerspectiveCamera(42, 1, .1, 180); camera.position.copy(INITIAL_CAMERA_POSITION)
+    const controls = new OrbitControls(camera, renderer.domElement); controls.target.copy(INITIAL_CAMERA_TARGET); controls.enableDamping = true; controls.dampingFactor = .075; controls.zoomToCursor = true; controls.enablePan = true; controls.mouseButtons.RIGHT = THREE.MOUSE.PAN; controls.minDistance = 24; controls.maxDistance = 76; controls.minPolarAngle = .24; controls.maxPolarAngle = 1.32; controls.screenSpacePanning = false; controls.panSpeed = .55; controls.rotateSpeed = .55
+    scene.add(new THREE.HemisphereLight('#f6dfb3', '#30251d', 2.05))
+    const sunlight = new THREE.DirectionalLight('#ffe0ad', 3.1); sunlight.position.set(-24, 36, -18); sunlight.castShadow = true; sunlight.shadow.mapSize.set(1024, 1024); sunlight.shadow.camera.left = -24; sunlight.shadow.camera.right = 24; sunlight.shadow.camera.top = 24; sunlight.shadow.camera.bottom = -24; sunlight.shadow.bias = -.00025; sunlight.shadow.normalBias = .025; scene.add(sunlight)
+    const terrain = makeTerrain(world), markers = new THREE.Group(); scene.add(terrain, markers); viewRef.current = { renderer, scene, camera, controls, terrain, markers }
+    const resize = () => { const width = Math.max(1, host.clientWidth), height = Math.max(1, host.clientHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.setSize(width, height, false); camera.aspect = width / height; camera.updateProjectionMatrix() }
+    const observer = new ResizeObserver(resize); observer.observe(host); resize()
+    const lost = (event: Event) => { event.preventDefault(); renderer.setAnimationLoop(null); controls.dispose(); disposeObject(scene); renderer.dispose(); viewRef.current = null; setWebglUnavailable(true) }; renderer.domElement.addEventListener('webglcontextlost', lost)
+    renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera) })
+    return () => {
+      observer.disconnect(); renderer.domElement.removeEventListener('webglcontextlost', lost); renderer.setAnimationLoop(null); controls.dispose()
+      disposeObject(scene); renderer.dispose(); renderer.domElement.remove(); viewRef.current = null
+    }
+  }, [world])
+  useEffect(() => {
+    const view = viewRef.current; if (!view) return
+    disposeObject(view.markers); view.markers.clear(); view.terrain.updateMatrixWorld(true)
+    if (showLocations) {
+      world.spice_fields.forEach((point, i) => addMarker(view.markers, view.terrain, world, point, 0xffc34f, 'S', `Spice ${i + 1}`))
+      world.settlements.forEach((point, i) => addMarker(view.markers, view.terrain, world, point, 0xf0dfc3, '⌂', `Settlement ${i + 1}`))
+      world.water_stations.forEach((point, i) => addMarker(view.markers, view.terrain, world, point, 0x64d7e4, 'W', `Water ${i + 1}`))
+    }
+    if (harvester) addMarker(view.markers, view.terrain, world, harvester, 0xff9235, 'H', 'Harvester')
+  }, [world, harvester, showLocations])
+  if (webglUnavailable) return <div className="terrain-3d-fallback"><p>WebGL is unavailable. Showing the 2D terrain map.</p><MapCanvas world={world} harvester={harvester} showLocations={showLocations}/></div>
+  return <div ref={hostRef} className="terrain-3d-host" role="img" aria-label="Interactive three-dimensional desert terrain with simulation locations"><button className="terrain-reset" type="button" onClick={() => { const view = viewRef.current; if (!view) return; view.camera.position.copy(INITIAL_CAMERA_POSITION); view.controls.target.copy(INITIAL_CAMERA_TARGET); view.controls.update() }}>Reset view</button></div>
+}
