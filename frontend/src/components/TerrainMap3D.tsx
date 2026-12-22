@@ -4,15 +4,18 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import MapCanvas from './MapCanvas'
 import type { Point, World } from '../types'
 
-type Props = { world: World; harvester?: Point; showLocations?: boolean }
+type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean }
 type MeshData = { positions: Float32Array; colors: Float32Array; uvs: Float32Array; indices: Uint32Array; resolution: number }
-type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group }
+type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group; riskOverlay: THREE.Mesh | null }
 const meshCache = new WeakMap<World, MeshData>()
 const RESOLUTION = 200
 const HEIGHT_SCALE = 8
 const WORLD_SPAN = 40
 const INITIAL_CAMERA_POSITION = new THREE.Vector3(31, 31, 42)
 const INITIAL_CAMERA_TARGET = new THREE.Vector3(0, .1, 0)
+const RISK_LOW = new THREE.Color('#20CDBB')
+const RISK_MEDIUM = new THREE.Color('#A78BFA')
+const RISK_HIGH = new THREE.Color('#FF405A')
 const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value))
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t
 const fade = (value: number) => value * value * value * (value * (value * 6 - 15) + 10)
@@ -90,6 +93,55 @@ function makeTerrain(world: World) {
   const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .97, metalness: 0, bumpMap: makeSurfaceTexture(world.seed), bumpScale: .025, side: THREE.FrontSide })
   const mesh = new THREE.Mesh(geometry, material); mesh.receiveShadow = true; mesh.castShadow = true; mesh.name = 'procedural-desert-terrain'; return mesh
 }
+function riskAt(probabilities: readonly (readonly number[])[], x: number, z: number, width: number, height: number) {
+  const gx = clamp(x - .5, 0, width - 1), gz = clamp(z - .5, 0, height - 1)
+  const x0 = Math.floor(gx), z0 = Math.floor(gz), x1 = Math.min(x0 + 1, width - 1), z1 = Math.min(z0 + 1, height - 1)
+  const tx = gx - x0, tz = gz - z0
+  const top = lerp(probabilities[z0][x0], probabilities[z0][x1], tx)
+  const bottom = lerp(probabilities[z1][x0], probabilities[z1][x1], tx)
+  return clamp(lerp(top, bottom, tz))
+}
+function riskColor(value: number, color: THREE.Color) {
+  if (value <= .5) return color.copy(RISK_LOW).lerp(RISK_MEDIUM, value * 2)
+  return color.copy(RISK_MEDIUM).lerp(RISK_HIGH, (value - .5) * 2)
+}
+function updateRiskOverlay(view: View, world: World, probabilities: readonly (readonly number[])[] | undefined, visible: boolean) {
+  const valid = probabilities?.length === world.height && probabilities.every(row => row.length === world.width)
+  if (!valid || !probabilities) {
+    if (view.riskOverlay) { view.scene.remove(view.riskOverlay); disposeObject(view.riskOverlay); view.riskOverlay = null }
+    return
+  }
+  if (!view.riskOverlay) {
+    const terrainGeometry = view.terrain.geometry
+    const terrainPositions = terrainGeometry.getAttribute('position') as THREE.BufferAttribute
+    const positions = new Float32Array(terrainPositions.array)
+    const indices = terrainGeometry.index?.array
+    if (!indices) return
+    for (let i = 0; i < positions.length / 3; i++) positions[i * 3 + 1] += .055
+    const geometry = new THREE.BufferGeometry()
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(indices), 1))
+    const colors = new Float32Array(positions.length)
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+    const material = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: .56, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })
+    view.riskOverlay = new THREE.Mesh(geometry, material)
+    view.riskOverlay.name = 'synthetic-risk-terrain-overlay'
+    view.riskOverlay.renderOrder = 1
+    view.scene.add(view.riskOverlay)
+  }
+
+  const positions = view.riskOverlay.geometry.getAttribute('position') as THREE.BufferAttribute
+  const colors = view.riskOverlay.geometry.getAttribute('color') as THREE.BufferAttribute
+  const color = new THREE.Color()
+  for (let i = 0; i < positions.count; i++) {
+    const x = (positions.getX(i) / WORLD_SPAN + .5) * world.width
+    const z = (positions.getZ(i) / WORLD_SPAN + .5) * world.height
+    riskColor(riskAt(probabilities, x, z, world.width, world.height), color)
+    colors.setXYZ(i, color.r, color.g, color.b)
+  }
+  colors.needsUpdate = true
+  view.riskOverlay.visible = visible
+}
 function makeLabel(text: string, color: string) {
   const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d')!; canvas.width = 256; canvas.height = 64
   ctx.fillStyle = 'rgba(19,15,11,.88)'; ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.beginPath(); ctx.roundRect(4, 4, 248, 56, 14); ctx.fill(); ctx.stroke()
@@ -117,7 +169,7 @@ function disposeObject(root: THREE.Object3D) {
   })
 }
 
-export default function TerrainMap3D({ world, harvester, showLocations = true }: Props) {
+export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true }: Props) {
   const hostRef = useRef<HTMLDivElement>(null), viewRef = useRef<View | null>(null)
   const [webglUnavailable, setWebglUnavailable] = useState(false)
   useEffect(() => {
@@ -133,7 +185,7 @@ export default function TerrainMap3D({ world, harvester, showLocations = true }:
     const controls = new OrbitControls(camera, renderer.domElement); controls.target.copy(INITIAL_CAMERA_TARGET); controls.enableDamping = true; controls.dampingFactor = .075; controls.zoomToCursor = true; controls.enablePan = true; controls.mouseButtons.RIGHT = THREE.MOUSE.PAN; controls.minDistance = 24; controls.maxDistance = 76; controls.minPolarAngle = .24; controls.maxPolarAngle = 1.32; controls.screenSpacePanning = false; controls.panSpeed = .55; controls.rotateSpeed = .55
     scene.add(new THREE.HemisphereLight('#f6dfb3', '#30251d', 2.05))
     const sunlight = new THREE.DirectionalLight('#ffe0ad', 3.1); sunlight.position.set(-24, 36, -18); sunlight.castShadow = true; sunlight.shadow.mapSize.set(1024, 1024); sunlight.shadow.camera.left = -24; sunlight.shadow.camera.right = 24; sunlight.shadow.camera.top = 24; sunlight.shadow.camera.bottom = -24; sunlight.shadow.bias = -.00025; sunlight.shadow.normalBias = .025; scene.add(sunlight)
-    const terrain = makeTerrain(world), markers = new THREE.Group(); scene.add(terrain, markers); viewRef.current = { renderer, scene, camera, controls, terrain, markers }
+    const terrain = makeTerrain(world), markers = new THREE.Group(); scene.add(terrain, markers); viewRef.current = { renderer, scene, camera, controls, terrain, markers, riskOverlay: null }
     const resize = () => { const width = Math.max(1, host.clientWidth), height = Math.max(1, host.clientHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.setSize(width, height, false); camera.aspect = width / height; camera.updateProjectionMatrix() }
     const observer = new ResizeObserver(resize); observer.observe(host); resize()
     const lost = (event: Event) => { event.preventDefault(); renderer.setAnimationLoop(null); controls.dispose(); disposeObject(scene); renderer.dispose(); viewRef.current = null; setWebglUnavailable(true) }; renderer.domElement.addEventListener('webglcontextlost', lost)
@@ -143,6 +195,13 @@ export default function TerrainMap3D({ world, harvester, showLocations = true }:
       disposeObject(scene); renderer.dispose(); renderer.domElement.remove(); viewRef.current = null
     }
   }, [world])
+  useEffect(() => {
+    const view = viewRef.current
+    if (view) updateRiskOverlay(view, world, riskProbability, showRisk)
+  }, [world, riskProbability])
+  useEffect(() => {
+    if (viewRef.current?.riskOverlay) viewRef.current.riskOverlay.visible = showRisk
+  }, [showRisk])
   useEffect(() => {
     const view = viewRef.current; if (!view) return
     disposeObject(view.markers); view.markers.clear(); view.terrain.updateMatrixWorld(true)
