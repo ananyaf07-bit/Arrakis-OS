@@ -31,3 +31,23 @@ export type ThreatEventSnapshot = {
   active_events: ThreatEvent[]
   historical_events: ThreatEvent[]
 }
+export type RouteStatus = 'success' | 'insufficient_water' | 'unreachable'
+export type RouteRiskPoint = Point & { probability: number }
+export type RoutePlanRequest = { spice_field_index: number }
+export type RoutePlanResponse = {
+  status: RouteStatus
+  world_seed: number
+  simulation_tick: number
+  start: Point
+  destination: Point
+  path: Point[]
+  steps: number
+  terrain_cost: number
+  risk_penalty: number
+  total_cost: number
+  estimated_water: number
+  available_water: number
+  minimum_required_water: number | null
+  path_risk: RouteRiskPoint[]
+  data_source: 'synthetic_simulation'
+}

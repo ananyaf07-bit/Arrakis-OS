@@ -2,20 +2,20 @@ import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import MapCanvas from './MapCanvas'
-import type { Point, ThreatEvent, ThreatSeverity, World } from '../types'
+import type { Point, RoutePlanResponse, ThreatEvent, ThreatSeverity, World } from '../types'
 
-type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean; threatEvents?: readonly ThreatEvent[] }
+type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean; threatEvents?: readonly ThreatEvent[]; plannedRoute?: RoutePlanResponse | null; showRoute?: boolean }
 type MeshData = { positions: Float32Array; colors: Float32Array; uvs: Float32Array; indices: Uint32Array; resolution: number }
-type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group; eventMarkers: THREE.Group; riskOverlay: THREE.Mesh | null }
+type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group; eventMarkers: THREE.Group; routeMarkers: THREE.Group; riskOverlay: THREE.Mesh | null }
 const meshCache = new WeakMap<World, MeshData>()
 const RESOLUTION = 200
 const HEIGHT_SCALE = 8
 const WORLD_SPAN = 40
 const INITIAL_CAMERA_POSITION = new THREE.Vector3(31, 31, 42)
 const INITIAL_CAMERA_TARGET = new THREE.Vector3(0, .1, 0)
-const RISK_LOW = new THREE.Color('#20CDBB')
-const RISK_MEDIUM = new THREE.Color('#A78BFA')
-const RISK_HIGH = new THREE.Color('#FF405A')
+const RISK_LOW = new THREE.Color('#F59E0B')
+const RISK_MEDIUM = new THREE.Color('#DC2626')
+const RISK_HIGH = new THREE.Color('#4A044E')
 const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value))
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t
 const fade = (value: number) => value * value * value * (value * (value * 6 - 15) + 10)
@@ -149,11 +149,15 @@ function makeLabel(text: string, color: string) {
   const texture = new THREE.CanvasTexture(canvas); texture.colorSpace = THREE.SRGBColorSpace
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false })); sprite.scale.set(3.0, .75, 1); sprite.position.y = .75; return sprite
 }
+function terrainSurfacePoint(terrain: THREE.Mesh, world: World, point: Point, clearance: number) {
+  const x = (point.x + .5) / world.width * WORLD_SPAN - WORLD_SPAN / 2
+  const z = (point.y + .5) / world.height * WORLD_SPAN - WORLD_SPAN / 2
+  const raycaster = new THREE.Raycaster(new THREE.Vector3(x, 100, z), new THREE.Vector3(0, -1, 0))
+  const hit = raycaster.intersectObject(terrain, false)[0]
+  return new THREE.Vector3(x, (hit?.point.y ?? sampleVisualElevation(world, point.x + .5, point.y + .5)) + clearance, z)
+}
 function addMarker(group: THREE.Group, terrain: THREE.Mesh, world: World, point: Point, color: number, symbol: string, title: string) {
-  const x = (point.x + .5) / world.width * WORLD_SPAN - WORLD_SPAN / 2, z = (point.y + .5) / world.height * WORLD_SPAN - WORLD_SPAN / 2
-  const raycaster = new THREE.Raycaster(new THREE.Vector3(x, 100, z), new THREE.Vector3(0, -1, 0)), hit = raycaster.intersectObject(terrain, false)[0]
-  const y = (hit?.point.y ?? sampleVisualElevation(world, point.x + .5, point.y + .5)) + .22
-  const marker = new THREE.Group(); marker.position.set(x, y, z)
+  const marker = new THREE.Group(); marker.position.copy(terrainSurfacePoint(terrain, world, point, .22))
   const material = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: .5, roughness: .55 })
   const sphere = new THREE.Mesh(new THREE.SphereGeometry(.24, 14, 10), material); marker.add(sphere)
   const halo = new THREE.Mesh(new THREE.TorusGeometry(.34, .035, 6, 20), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: .8 })); halo.rotation.x = Math.PI / 2; marker.add(halo)
@@ -169,13 +173,8 @@ function severityColor(severity: ThreatSeverity) {
   }
 }
 function addThreatEventMarker(group: THREE.Group, terrain: THREE.Mesh, world: World, event: ThreatEvent) {
-  const x = (event.x + .5) / world.width * WORLD_SPAN - WORLD_SPAN / 2
-  const z = (event.y + .5) / world.height * WORLD_SPAN - WORLD_SPAN / 2
-  const raycaster = new THREE.Raycaster(new THREE.Vector3(x, 100, z), new THREE.Vector3(0, -1, 0))
-  const hit = raycaster.intersectObject(terrain, false)[0]
-  const y = (hit?.point.y ?? sampleVisualElevation(world, event.x + .5, event.y + .5)) + .28
   const marker = new THREE.Group()
-  marker.position.set(x, y, z)
+  marker.position.copy(terrainSurfacePoint(terrain, world, event, .28))
   const baseColor = new THREE.Color(severityColor(event.severity))
   const resolved = event.status === 'resolved'
   const displayColor = resolved ? baseColor.lerp(new THREE.Color('#77736e'), .62) : baseColor
@@ -192,6 +191,50 @@ function addThreatEventMarker(group: THREE.Group, terrain: THREE.Mesh, world: Wo
   marker.userData = { eventId: event.id, worldX: event.x, worldY: event.y, severity: event.severity, status: event.status }
   group.add(marker)
 }
+function makeRouteRibbon(path: readonly Point[], terrain: THREE.Mesh, world: World) {
+  if (path.length < 2) return null
+  const surface = path.map(point => terrainSurfacePoint(terrain, world, point, .19))
+  const positions = new Float32Array(surface.length * 2 * 3)
+  const indices = new Uint32Array((surface.length - 1) * 6)
+  const halfWidth = .085
+  for (let i = 0; i < surface.length; i++) {
+    const before = surface[Math.max(0, i - 1)], after = surface[Math.min(surface.length - 1, i + 1)]
+    let tangentX = after.x - before.x, tangentZ = after.z - before.z
+    const length = Math.hypot(tangentX, tangentZ) || 1
+    tangentX /= length; tangentZ /= length
+    const offsetX = -tangentZ * halfWidth, offsetZ = tangentX * halfWidth
+    const base = i * 6
+    positions[base] = surface[i].x + offsetX; positions[base + 1] = surface[i].y; positions[base + 2] = surface[i].z + offsetZ
+    positions[base + 3] = surface[i].x - offsetX; positions[base + 4] = surface[i].y; positions[base + 5] = surface[i].z - offsetZ
+    if (i < surface.length - 1) {
+      const vertex = i * 2, index = i * 6
+      indices[index] = vertex; indices[index + 1] = vertex + 1; indices[index + 2] = vertex + 2
+      indices[index + 3] = vertex + 1; indices[index + 4] = vertex + 3; indices[index + 5] = vertex + 2
+    }
+  }
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+  geometry.computeVertexNormals()
+  const material = new THREE.MeshStandardMaterial({ color: '#111111', emissive: '#111111', emissiveIntensity: .12, roughness: .82, side: THREE.DoubleSide, depthWrite: false })
+  const ribbon = new THREE.Mesh(geometry, material)
+  ribbon.name = 'planned-route-ribbon'
+  ribbon.renderOrder = 2
+  return ribbon
+}
+function addRouteEndpoint(group: THREE.Group, terrain: THREE.Mesh, world: World, point: Point, color: number, symbol: string, labelText: string) {
+  const marker = new THREE.Group()
+  marker.position.copy(terrainSurfacePoint(terrain, world, point, .29))
+  const material = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: .7, roughness: .5 })
+  marker.add(new THREE.Mesh(new THREE.SphereGeometry(.21, 16, 12), material))
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(.34, .045, 8, 24), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: .9 }))
+  halo.rotation.x = Math.PI / 2
+  marker.add(halo)
+  const label = makeLabel(`${symbol}  ${labelText}`, `#${new THREE.Color(color).getHexString()}`)
+  label.position.set(symbol === 'H' ? -.5 : .48, .78, 0)
+  marker.add(label)
+  group.add(marker)
+}
 function disposeObject(root: THREE.Object3D) {
   root.traverse(object => {
     const mesh = object as THREE.Mesh, geometry = mesh.geometry
@@ -201,7 +244,7 @@ function disposeObject(root: THREE.Object3D) {
   })
 }
 
-export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true, threatEvents = [] }: Props) {
+export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true, threatEvents = [], plannedRoute = null, showRoute = true }: Props) {
   const hostRef = useRef<HTMLDivElement>(null), viewRef = useRef<View | null>(null)
   const [webglUnavailable, setWebglUnavailable] = useState(false)
   useEffect(() => {
@@ -217,7 +260,7 @@ export default function TerrainMap3D({ world, harvester, showLocations = true, r
     const controls = new OrbitControls(camera, renderer.domElement); controls.target.copy(INITIAL_CAMERA_TARGET); controls.enableDamping = true; controls.dampingFactor = .075; controls.zoomToCursor = true; controls.enablePan = true; controls.mouseButtons.RIGHT = THREE.MOUSE.PAN; controls.minDistance = 24; controls.maxDistance = 76; controls.minPolarAngle = .24; controls.maxPolarAngle = 1.32; controls.screenSpacePanning = false; controls.panSpeed = .55; controls.rotateSpeed = .55
     scene.add(new THREE.HemisphereLight('#f6dfb3', '#30251d', 2.05))
     const sunlight = new THREE.DirectionalLight('#ffe0ad', 3.1); sunlight.position.set(-24, 36, -18); sunlight.castShadow = true; sunlight.shadow.mapSize.set(1024, 1024); sunlight.shadow.camera.left = -24; sunlight.shadow.camera.right = 24; sunlight.shadow.camera.top = 24; sunlight.shadow.camera.bottom = -24; sunlight.shadow.bias = -.00025; sunlight.shadow.normalBias = .025; scene.add(sunlight)
-    const terrain = makeTerrain(world), markers = new THREE.Group(), eventMarkers = new THREE.Group(); scene.add(terrain, markers, eventMarkers); viewRef.current = { renderer, scene, camera, controls, terrain, markers, eventMarkers, riskOverlay: null }
+    const terrain = makeTerrain(world), markers = new THREE.Group(), eventMarkers = new THREE.Group(), routeMarkers = new THREE.Group(); routeMarkers.name = 'planned-route-layer'; scene.add(terrain, markers, eventMarkers, routeMarkers); viewRef.current = { renderer, scene, camera, controls, terrain, markers, eventMarkers, routeMarkers, riskOverlay: null }
     const resize = () => { const width = Math.max(1, host.clientWidth), height = Math.max(1, host.clientHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.setSize(width, height, false); camera.aspect = width / height; camera.updateProjectionMatrix() }
     const observer = new ResizeObserver(resize); observer.observe(host); resize()
     const lost = (event: Event) => { event.preventDefault(); renderer.setAnimationLoop(null); controls.dispose(); disposeObject(scene); renderer.dispose(); viewRef.current = null; setWebglUnavailable(true) }; renderer.domElement.addEventListener('webglcontextlost', lost)
@@ -252,6 +295,19 @@ export default function TerrainMap3D({ world, harvester, showLocations = true, r
     view.terrain.updateMatrixWorld(true)
     threatEvents.forEach(event => addThreatEventMarker(view.eventMarkers, view.terrain, world, event))
   }, [world, threatEvents])
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    disposeObject(view.routeMarkers)
+    view.routeMarkers.clear()
+    view.routeMarkers.visible = showRoute && plannedRoute?.status === 'success' && plannedRoute.path.length > 0
+    if (!plannedRoute || plannedRoute.status !== 'success' || plannedRoute.path.length === 0) return
+    view.terrain.updateMatrixWorld(true)
+    const ribbon = makeRouteRibbon(plannedRoute.path, view.terrain, world)
+    if (ribbon) view.routeMarkers.add(ribbon)
+    addRouteEndpoint(view.routeMarkers, view.terrain, world, plannedRoute.start, 0x67e8f9, 'H', 'Route start')
+    addRouteEndpoint(view.routeMarkers, view.terrain, world, plannedRoute.destination, 0xffd166, 'S', 'Spice destination')
+  }, [world, plannedRoute, showRoute])
   if (webglUnavailable) return <div className="terrain-3d-fallback"><p>WebGL is unavailable. Showing the 2D terrain map.</p><MapCanvas world={world} harvester={harvester} showLocations={showLocations}/></div>
   return <div ref={hostRef} className="terrain-3d-host" role="img" aria-label="Interactive three-dimensional desert terrain with simulation locations"><button className="terrain-reset" type="button" onClick={() => { const view = viewRef.current; if (!view) return; view.camera.position.copy(INITIAL_CAMERA_POSITION); view.controls.target.copy(INITIAL_CAMERA_TARGET); view.controls.update() }}>Reset view</button></div>
 }
