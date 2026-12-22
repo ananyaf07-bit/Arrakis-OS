@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import MapCanvas from './MapCanvas'
-import type { Point, World } from '../types'
+import type { Point, ThreatEvent, ThreatSeverity, World } from '../types'
 
-type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean }
+type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean; threatEvents?: readonly ThreatEvent[] }
 type MeshData = { positions: Float32Array; colors: Float32Array; uvs: Float32Array; indices: Uint32Array; resolution: number }
-type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group; riskOverlay: THREE.Mesh | null }
+type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group; eventMarkers: THREE.Group; riskOverlay: THREE.Mesh | null }
 const meshCache = new WeakMap<World, MeshData>()
 const RESOLUTION = 200
 const HEIGHT_SCALE = 8
@@ -160,6 +160,38 @@ function addMarker(group: THREE.Group, terrain: THREE.Mesh, world: World, point:
   const label = makeLabel(`${symbol}  ${title}`, `#${new THREE.Color(color).getHexString()}`); label.position.set(.45, .75, 0); marker.add(label)
   marker.userData = { worldX: point.x, worldY: point.y, symbol, title }; group.add(marker)
 }
+function severityColor(severity: ThreatSeverity) {
+  switch (severity) {
+    case 'low': return 0x20cdbb
+    case 'moderate': return 0xa78bfa
+    case 'high': return 0xffa43a
+    case 'critical': return 0xff405a
+  }
+}
+function addThreatEventMarker(group: THREE.Group, terrain: THREE.Mesh, world: World, event: ThreatEvent) {
+  const x = (event.x + .5) / world.width * WORLD_SPAN - WORLD_SPAN / 2
+  const z = (event.y + .5) / world.height * WORLD_SPAN - WORLD_SPAN / 2
+  const raycaster = new THREE.Raycaster(new THREE.Vector3(x, 100, z), new THREE.Vector3(0, -1, 0))
+  const hit = raycaster.intersectObject(terrain, false)[0]
+  const y = (hit?.point.y ?? sampleVisualElevation(world, event.x + .5, event.y + .5)) + .28
+  const marker = new THREE.Group()
+  marker.position.set(x, y, z)
+  const baseColor = new THREE.Color(severityColor(event.severity))
+  const resolved = event.status === 'resolved'
+  const displayColor = resolved ? baseColor.lerp(new THREE.Color('#77736e'), .62) : baseColor
+  const color = displayColor.getHex()
+  const symbol = resolved ? new THREE.Mesh(new THREE.SphereGeometry(.19, 14, 10), new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: .3, roughness: .65 })) : new THREE.Mesh(new THREE.OctahedronGeometry(.27, 0), new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: .65, roughness: .5 }))
+  marker.add(symbol)
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(resolved ? .29 : .39, .035, 6, 20), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: resolved ? .35 : .9 }))
+  halo.rotation.x = Math.PI / 2
+  marker.add(halo)
+  const statusLabel = resolved ? 'RESOLVED' : 'ACTIVE'
+  const label = makeLabel(`SIM ${event.severity.toUpperCase()} · ${statusLabel}`, `#${new THREE.Color(color).getHexString()}`)
+  label.position.set(.5, .8, 0)
+  marker.add(label)
+  marker.userData = { eventId: event.id, worldX: event.x, worldY: event.y, severity: event.severity, status: event.status }
+  group.add(marker)
+}
 function disposeObject(root: THREE.Object3D) {
   root.traverse(object => {
     const mesh = object as THREE.Mesh, geometry = mesh.geometry
@@ -169,7 +201,7 @@ function disposeObject(root: THREE.Object3D) {
   })
 }
 
-export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true }: Props) {
+export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true, threatEvents = [] }: Props) {
   const hostRef = useRef<HTMLDivElement>(null), viewRef = useRef<View | null>(null)
   const [webglUnavailable, setWebglUnavailable] = useState(false)
   useEffect(() => {
@@ -185,7 +217,7 @@ export default function TerrainMap3D({ world, harvester, showLocations = true, r
     const controls = new OrbitControls(camera, renderer.domElement); controls.target.copy(INITIAL_CAMERA_TARGET); controls.enableDamping = true; controls.dampingFactor = .075; controls.zoomToCursor = true; controls.enablePan = true; controls.mouseButtons.RIGHT = THREE.MOUSE.PAN; controls.minDistance = 24; controls.maxDistance = 76; controls.minPolarAngle = .24; controls.maxPolarAngle = 1.32; controls.screenSpacePanning = false; controls.panSpeed = .55; controls.rotateSpeed = .55
     scene.add(new THREE.HemisphereLight('#f6dfb3', '#30251d', 2.05))
     const sunlight = new THREE.DirectionalLight('#ffe0ad', 3.1); sunlight.position.set(-24, 36, -18); sunlight.castShadow = true; sunlight.shadow.mapSize.set(1024, 1024); sunlight.shadow.camera.left = -24; sunlight.shadow.camera.right = 24; sunlight.shadow.camera.top = 24; sunlight.shadow.camera.bottom = -24; sunlight.shadow.bias = -.00025; sunlight.shadow.normalBias = .025; scene.add(sunlight)
-    const terrain = makeTerrain(world), markers = new THREE.Group(); scene.add(terrain, markers); viewRef.current = { renderer, scene, camera, controls, terrain, markers, riskOverlay: null }
+    const terrain = makeTerrain(world), markers = new THREE.Group(), eventMarkers = new THREE.Group(); scene.add(terrain, markers, eventMarkers); viewRef.current = { renderer, scene, camera, controls, terrain, markers, eventMarkers, riskOverlay: null }
     const resize = () => { const width = Math.max(1, host.clientWidth), height = Math.max(1, host.clientHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.setSize(width, height, false); camera.aspect = width / height; camera.updateProjectionMatrix() }
     const observer = new ResizeObserver(resize); observer.observe(host); resize()
     const lost = (event: Event) => { event.preventDefault(); renderer.setAnimationLoop(null); controls.dispose(); disposeObject(scene); renderer.dispose(); viewRef.current = null; setWebglUnavailable(true) }; renderer.domElement.addEventListener('webglcontextlost', lost)
@@ -212,6 +244,14 @@ export default function TerrainMap3D({ world, harvester, showLocations = true, r
     }
     if (harvester) addMarker(view.markers, view.terrain, world, harvester, 0xff9235, 'H', 'Harvester')
   }, [world, harvester, showLocations])
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    disposeObject(view.eventMarkers)
+    view.eventMarkers.clear()
+    view.terrain.updateMatrixWorld(true)
+    threatEvents.forEach(event => addThreatEventMarker(view.eventMarkers, view.terrain, world, event))
+  }, [world, threatEvents])
   if (webglUnavailable) return <div className="terrain-3d-fallback"><p>WebGL is unavailable. Showing the 2D terrain map.</p><MapCanvas world={world} harvester={harvester} showLocations={showLocations}/></div>
   return <div ref={hostRef} className="terrain-3d-host" role="img" aria-label="Interactive three-dimensional desert terrain with simulation locations"><button className="terrain-reset" type="button" onClick={() => { const view = viewRef.current; if (!view) return; view.camera.position.copy(INITIAL_CAMERA_POSITION); view.controls.target.copy(INITIAL_CAMERA_TARGET); view.controls.update() }}>Reset view</button></div>
 }
