@@ -4,9 +4,15 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import MapCanvas from './MapCanvas'
 import type { Point, RoutePlanResponse, ThreatEvent, ThreatSeverity, World } from '../types'
 
-type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean; threatEvents?: readonly ThreatEvent[]; plannedRoute?: RoutePlanResponse | null; showRoute?: boolean }
+type Props = { world: World; harvester?: Point; showLocations?: boolean; riskProbability?: readonly (readonly number[])[]; showRisk?: boolean; threatEvents?: readonly ThreatEvent[]; plannedRoute?: RoutePlanResponse | null; comparisonPath?: readonly Point[] | null; showRoute?: boolean; cameraResetKey?: number }
 type MeshData = { positions: Float32Array; colors: Float32Array; uvs: Float32Array; indices: Uint32Array; resolution: number }
 type View = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; terrain: THREE.Mesh; markers: THREE.Group; eventMarkers: THREE.Group; routeMarkers: THREE.Group; riskOverlay: THREE.Mesh | null }
+function resetCamera(view: View | null) {
+  if (!view) return
+  view.camera.position.copy(INITIAL_CAMERA_POSITION)
+  view.controls.target.copy(INITIAL_CAMERA_TARGET)
+  view.controls.update()
+}
 const meshCache = new WeakMap<World, MeshData>()
 const RESOLUTION = 200
 const HEIGHT_SCALE = 8
@@ -185,18 +191,19 @@ function addThreatEventMarker(group: THREE.Group, terrain: THREE.Mesh, world: Wo
   halo.rotation.x = Math.PI / 2
   marker.add(halo)
   const statusLabel = resolved ? 'RESOLVED' : 'ACTIVE'
-  const label = makeLabel(`SIM ${event.severity.toUpperCase()} · ${statusLabel}`, `#${new THREE.Color(color).getHexString()}`)
+  const sourceLabel = event.data_source === 'preconfigured_demo_scenario' ? 'DEMO' : 'SIM'
+  const label = makeLabel(`${sourceLabel} ${event.severity.toUpperCase()} · ${statusLabel}`, `#${new THREE.Color(color).getHexString()}`)
   label.position.set(.5, .8, 0)
   marker.add(label)
   marker.userData = { eventId: event.id, worldX: event.x, worldY: event.y, severity: event.severity, status: event.status }
   group.add(marker)
 }
-function makeRouteRibbon(path: readonly Point[], terrain: THREE.Mesh, world: World) {
+function makeRouteRibbon(path: readonly Point[], terrain: THREE.Mesh, world: World, options: { color?: string; opacity?: number; width?: number; lift?: number } = {}) {
   if (path.length < 2) return null
-  const surface = path.map(point => terrainSurfacePoint(terrain, world, point, .19))
+  const surface = path.map(point => terrainSurfacePoint(terrain, world, point, options.lift ?? .25))
   const positions = new Float32Array(surface.length * 2 * 3)
   const indices = new Uint32Array((surface.length - 1) * 6)
-  const halfWidth = .085
+  const halfWidth = options.width ?? .085
   for (let i = 0; i < surface.length; i++) {
     const before = surface[Math.max(0, i - 1)], after = surface[Math.min(surface.length - 1, i + 1)]
     let tangentX = after.x - before.x, tangentZ = after.z - before.z
@@ -216,7 +223,8 @@ function makeRouteRibbon(path: readonly Point[], terrain: THREE.Mesh, world: Wor
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   geometry.setIndex(new THREE.BufferAttribute(indices, 1))
   geometry.computeVertexNormals()
-  const material = new THREE.MeshStandardMaterial({ color: '#111111', emissive: '#111111', emissiveIntensity: .12, roughness: .82, side: THREE.DoubleSide, depthWrite: false })
+  const color = options.color ?? '#111111'
+  const material = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: options.opacity === undefined ? .12 : .02, roughness: .82, side: THREE.DoubleSide, depthWrite: false, transparent: options.opacity !== undefined, opacity: options.opacity ?? 1 })
   const ribbon = new THREE.Mesh(geometry, material)
   ribbon.name = 'planned-route-ribbon'
   ribbon.renderOrder = 2
@@ -244,7 +252,7 @@ function disposeObject(root: THREE.Object3D) {
   })
 }
 
-export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true, threatEvents = [], plannedRoute = null, showRoute = true }: Props) {
+export default function TerrainMap3D({ world, harvester, showLocations = true, riskProbability, showRisk = true, threatEvents = [], plannedRoute = null, comparisonPath = null, showRoute = true, cameraResetKey = 0 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null), viewRef = useRef<View | null>(null)
   const [webglUnavailable, setWebglUnavailable] = useState(false)
   useEffect(() => {
@@ -275,6 +283,9 @@ export default function TerrainMap3D({ world, harvester, showLocations = true, r
     if (view) updateRiskOverlay(view, world, riskProbability, showRisk)
   }, [world, riskProbability])
   useEffect(() => {
+    resetCamera(viewRef.current)
+  }, [cameraResetKey])
+  useEffect(() => {
     if (viewRef.current?.riskOverlay) viewRef.current.riskOverlay.visible = showRisk
   }, [showRisk])
   useEffect(() => {
@@ -300,14 +311,18 @@ export default function TerrainMap3D({ world, harvester, showLocations = true, r
     if (!view) return
     disposeObject(view.routeMarkers)
     view.routeMarkers.clear()
-    view.routeMarkers.visible = showRoute && plannedRoute?.status === 'success' && plannedRoute.path.length > 0
+    view.routeMarkers.visible = showRoute && ((plannedRoute?.status === 'success' && plannedRoute.path.length > 0) || Boolean(comparisonPath?.length))
     if (!plannedRoute || plannedRoute.status !== 'success' || plannedRoute.path.length === 0) return
     view.terrain.updateMatrixWorld(true)
+    if (comparisonPath?.length) {
+      const original = makeRouteRibbon(comparisonPath, view.terrain, world, { color: '#d4c3a3', opacity: .42, width: .045, lift: .18 })
+      if (original) view.routeMarkers.add(original)
+    }
     const ribbon = makeRouteRibbon(plannedRoute.path, view.terrain, world)
     if (ribbon) view.routeMarkers.add(ribbon)
     addRouteEndpoint(view.routeMarkers, view.terrain, world, plannedRoute.start, 0x67e8f9, 'H', 'Route start')
     addRouteEndpoint(view.routeMarkers, view.terrain, world, plannedRoute.destination, 0xffd166, 'S', 'Spice destination')
-  }, [world, plannedRoute, showRoute])
+  }, [world, plannedRoute, comparisonPath, showRoute])
   if (webglUnavailable) return <div className="terrain-3d-fallback"><p>WebGL is unavailable. Showing the 2D terrain map.</p><MapCanvas world={world} harvester={harvester} showLocations={showLocations}/></div>
-  return <div ref={hostRef} className="terrain-3d-host" role="img" aria-label="Interactive three-dimensional desert terrain with simulation locations"><button className="terrain-reset" type="button" onClick={() => { const view = viewRef.current; if (!view) return; view.camera.position.copy(INITIAL_CAMERA_POSITION); view.controls.target.copy(INITIAL_CAMERA_TARGET); view.controls.update() }}>Reset view</button></div>
+  return <div ref={hostRef} className="terrain-3d-host" role="img" aria-label="Interactive three-dimensional desert terrain with simulation locations"><button className="terrain-reset" type="button" onClick={() => resetCamera(viewRef.current)}>Reset view</button></div>
 }

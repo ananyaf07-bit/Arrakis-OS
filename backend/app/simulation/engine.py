@@ -64,4 +64,11 @@ class SimulationEngine:
         with self._lock:
             return self._events.snapshot(self._state.tick)
 
+    def planning_snapshot(self) -> tuple[SimulationState, ThreatEventSnapshot]:
+        """Read simulation and event state under one engine lock."""
+        with self._lock:
+            state = self._state.model_copy(deep=True)
+            events = self._events.snapshot(self._state.tick)
+            return state, events
+
 engine = SimulationEngine()

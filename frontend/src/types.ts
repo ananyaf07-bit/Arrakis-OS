@@ -22,7 +22,7 @@ export type ThreatEvent = {
   severity: ThreatSeverity
   status: ThreatStatus
   resolved_tick: number | null
-  data_source: 'synthetic_simulation'
+  data_source: 'synthetic_simulation' | 'preconfigured_demo_scenario'
 }
 export type ThreatEventSnapshot = {
   current_tick: number
@@ -49,5 +49,43 @@ export type RoutePlanResponse = {
   available_water: number
   minimum_required_water: number | null
   path_risk: RouteRiskPoint[]
+  data_source: 'synthetic_simulation' | 'preconfigured_demo_scenario'
+}
+export type RerouteRequest = {
+  spice_field_index: number
+  destination: Point
+  world_seed: number
+  simulation_tick: number
+  start: Point
+  available_water: number
+  original_path: Point[]
+}
+export type RouteMetrics = {
+  path: Point[]
+  steps: number
+  terrain_cost: number
+  risk_penalty: number
+  total_cost: number
+  estimated_water: number
+  event_exposure: number
+}
+export type RerouteOutcome = 'rerouted' | 'no_safer_route' | 'insufficient_water' | 'unreachable' | 'no_relevant_event'
+export type RerouteReason =
+  | 'safer_event_exposure_route_found'
+  | 'no_feasible_route_with_lower_event_exposure'
+  | 'insufficient_water_for_any_route'
+  | 'destination_unreachable'
+  | 'no_active_event_within_relevance_radius'
+export type RerouteResponse = {
+  outcome: RerouteOutcome
+  reason: RerouteReason
+  world_seed: number
+  simulation_tick: number
+  start: Point
+  destination: Point
+  available_water: number
+  triggering_event_ids: string[]
+  original_route: RouteMetrics
+  revised_route: RouteMetrics | null
   data_source: 'synthetic_simulation'
 }
